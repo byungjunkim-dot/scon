@@ -904,6 +904,7 @@ async saveQuickMemo(memo: any) {
 
   // Billing
   async getBillingData(projectId: string) {
+    if (!projectId) return {};
     const { data, error } = await supabase
       .from('settings')
       .select('*')
@@ -915,14 +916,30 @@ async saveQuickMemo(memo: any) {
   },
 
   async saveBillingData(projectId: string, billingData: any) {
-    const { error } = await supabase
+    if (!projectId) {
+      throw new Error('프로젝트 ID가 없어 서버에 저장할 수 없습니다.');
+    }
+    const { data, error } = await supabase
       .from('settings')
-      .upsert({ id: `billing_data_${projectId}`, settings: billingData });
+      .upsert(
+        {
+          id: `billing_data_${projectId}`,
+          settings: billingData,
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'id' }
+      )
+      .select('id')
+      .single();
 
     if (error) throw error;
+    if (!data?.id) {
+      throw new Error('서버 저장 응답이 비어 있습니다.');
+    }
   },
 
   async deleteBillingData(projectId: string) {
+    if (!projectId) return;
     const { error } = await supabase
       .from('settings')
       .delete()
