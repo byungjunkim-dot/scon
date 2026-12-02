@@ -522,6 +522,11 @@ export default function App() {
     [schedules, selectedItemId]
   );
 
+  const latestBaselineRevision = useMemo(() => {
+    if (baselineRevisions.length === 0) return null;
+    return [...baselineRevisions].sort((a, b) => b.round - a.round)[0];
+  }, [baselineRevisions]);
+
   const handleLogin = (user: User) => {
     setCurrentUser(user);
     localStorage.setItem('cp_current_user', JSON.stringify(user));
@@ -1337,38 +1342,96 @@ export default function App() {
     }
   };
 
-  const handleSyncRevisionFromActual = () => {
-    if (!currentProjectId || baselineRevisions.length === 0) return;
-    
-    // Get the latest revision (highest round)
-    const latestRevision = [...baselineRevisions].sort((a, b) => b.round - a.round)[0];
-    
-    const copiedItems: ScheduleItem[] = schedules.map((item, idx) => ({
+  const handleSyncSchedulesFromLatestBaseline = async () => {
+    if (!currentProjectId) return;
+
+    if (!latestBaselineRevision || latestBaselineRevision.items.length === 0) {
+      alert('동기화할 최종 베이스라인 계획이 없습니다. 먼저 Baseline 계획 탭에서 계획을 등록해주세요.');
+      return;
+    }
+
+    const sourceItems = [...latestBaselineRevision.items].sort(sortScheduleItem);
+    const baselineRowIds = new Set(sourceItems.map(item => item.id));
+    const usedActualIds = new Set<string>();
+    const idMap = new Map<string, string>();
+    const timestamp = Date.now();
+
+    sourceItems.forEach((item, idx) => {
+      const candidateId =
+        item.sourceScheduleId &&
+        !item.sourceScheduleId.startsWith('b-') &&
+        !baselineRowIds.has(item.sourceScheduleId) &&
+        !usedActualIds.has(item.sourceScheduleId)
+          ? item.sourceScheduleId
+          : `s-${timestamp}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+
+      usedActualIds.add(candidateId);
+      idMap.set(item.id, candidateId);
+      if (item.sourceScheduleId && !idMap.has(item.sourceScheduleId)) {
+        idMap.set(item.sourceScheduleId, candidateId);
+      }
+    });
+
+    const syncedSchedules: ScheduleItem[] = sourceItems.map((item, idx) => {
+      const newId = idMap.get(item.id)!;
+      const mappedPredecessor = item.predecessor
+        ? (idMap.get(item.predecessor) ?? (usedActualIds.has(item.predecessor) ? item.predecessor : ''))
+        : '';
+
+      return {
+        ...item,
+        id: newId,
+        projectId: currentProjectId,
+        isBaseline: false,
+        baselineRound: undefined,
+        baselineRevisionId: undefined,
+        sourceScheduleId: null,
+        predecessor: mappedPredecessor,
+        sortOrder: idx
+      };
+    });
+
+    const updatedRevisionItems: ScheduleItem[] = sourceItems.map((item, idx) => ({
       ...item,
-      id: `b-${item.id}-${Date.now()}-${idx}`,
-      isBaseline: true,
-      sourceScheduleId: item.id,
+      sourceScheduleId: idMap.get(item.id) || item.sourceScheduleId || null,
       sortOrder: idx
     }));
-    
-    const updatedRevisions = baselineRevisions.map(r => {
-      if (r.id === latestRevision.id) {
-        return {
-          ...r,
-          items: copiedItems,
-          updatedAt: format(new Date(), 'yyyy-MM-dd')
-        };
+
+    try {
+      if (isSupabaseConfigured) {
+        const existingAll = await supabaseService.getSchedules(currentProjectId);
+        const existingActual = existingAll.filter(s => !s.isBaseline);
+
+        for (const oldItem of existingActual) {
+          if (!usedActualIds.has(oldItem.id)) {
+            await supabaseService.deleteSchedule(oldItem.id);
+          }
+        }
+
+        for (const newItem of syncedSchedules) {
+          await supabaseService.saveSchedule(newItem);
+        }
       }
-      return r;
-    });
-    
-    setBaselineRevisions(updatedRevisions);
-    localStorage.setItem(`cp_baseline_revisions_${currentProjectId}`, JSON.stringify(updatedRevisions));
-    
-    // Also update current active schedules if it's the one we just updated
-    if (selectedBaselineRevisionId === latestRevision.id) {
-      setBaselineSchedules(copiedItems);
-      localStorage.setItem(`cp_baseline_${currentProjectId}`, JSON.stringify(copiedItems));
+
+      setSchedules(syncedSchedules);
+      setSelectedItemId(null);
+      localStorage.setItem(`cp_schedules_${currentProjectId}`, JSON.stringify(syncedSchedules));
+
+      const updatedRevisions = baselineRevisions.map(r =>
+        r.id === latestBaselineRevision.id ? { ...r, items: updatedRevisionItems } : r
+      );
+      setBaselineRevisions(updatedRevisions);
+      localStorage.setItem(`cp_baseline_revisions_${currentProjectId}`, JSON.stringify(updatedRevisions));
+
+      if (selectedBaselineRevisionId === latestBaselineRevision.id) {
+        setBaselineSchedules(updatedRevisionItems);
+        localStorage.setItem(`cp_baseline_${currentProjectId}`, JSON.stringify(updatedRevisionItems));
+      }
+
+      alert(`최종 베이스라인 계획([${latestBaselineRevision.round}차] ${latestBaselineRevision.name})이 실행 공정표(간트차트)로 동기화되었습니다.`);
+    } catch (error) {
+      console.error('Error syncing schedules from latest baseline:', error);
+      alert('최종 베이스라인 계획 동기화에 실패했습니다.');
     }
   };
   // --- Baseline 차수(Revision) 관리 함수 끝 ---
@@ -1545,8 +1608,9 @@ export default function App() {
   );
 
   return (
-    <div className="flex h-screen bg-[#F9FAFB] overflow-hidden font-sans text-gray-900">
+    <div className="flex flex-col h-screen bg-[#F9FAFB] overflow-hidden font-sans text-gray-900">
       <SupabaseWarning />
+      <div className="flex-1 flex overflow-hidden">
 
       {viewMode === 'projects' ? (
         <div className="flex-1 flex flex-col overflow-hidden">
@@ -2120,12 +2184,18 @@ export default function App() {
                       <span>신규 공정 등록</span>
                     </button>
                   )}
-                  {/* 실행공정 동기화 버튼 추가 */}
+                  {/* 실행공정 동기화 버튼 */}
                   {tabMode === 'gantt' && (
                     <button
-                      onClick={() => setSyncConfirmModalOpen(true)}
+                      onClick={() => {
+                        if (!latestBaselineRevision || latestBaselineRevision.items.length === 0) {
+                          alert('동기화할 최종 베이스라인 계획이 없습니다. 먼저 Baseline 계획 탭에서 계획을 등록해주세요.');
+                          return;
+                        }
+                        setSyncConfirmModalOpen(true);
+                      }}
                       className="flex items-center gap-1.5 px-3 py-1.5 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg text-xs font-bold transition-all shadow-sm"
-                      title="최신 실행 공정표 데이터를 베이스라인 차수로 동기화합니다"
+                      title="최종 베이스라인 계획 데이터를 현재 실행 공정표(간트차트)로 동기화합니다"
                     >
                       <RefreshCw size={14} />
                       <span className="hidden sm:inline">실행공정 동기화</span>
@@ -2528,11 +2598,15 @@ export default function App() {
         isOpen={isSyncConfirmModalOpen}
         onClose={() => setSyncConfirmModalOpen(false)}
         onConfirm={() => {
-          handleSyncRevisionFromActual();
           setSyncConfirmModalOpen(false);
+          handleSyncSchedulesFromLatestBaseline();
         }}
         title="실행공정 동기화"
-        message="최신 실행 공정표 데이터를 베이스라인 차수로 동기화하시겠습니까?"
+        message={
+          latestBaselineRevision
+            ? `최종 베이스라인 계획([${latestBaselineRevision.round}차] ${latestBaselineRevision.name}, ${latestBaselineRevision.items.length}개 공정)을 현재 실행 공정표(간트차트)로 복사하여 덮어쓰시겠습니까?`
+            : '최종 베이스라인 계획 데이터를 현재 실행 공정표(간트차트)로 동기화하시겠습니까?'
+        }
         confirmText="동기화"
         cancelText="취소"
         type="info"
@@ -2559,6 +2633,7 @@ export default function App() {
         cancelText="머무르기"
         type="warning"
       />
+      </div>
     </div>
   );
 }
