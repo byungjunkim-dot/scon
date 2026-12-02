@@ -381,9 +381,7 @@ export const ConsolidatedBillingDashboard: React.FC<ConsolidatedBillingDashboard
         let storedSubContracts = supabaseData?.subContracts || null;
         let storedSubBillings = supabaseData?.subBillings || null;
 
-        const hasSavedData = Boolean(supabaseData) || Boolean(localStorage.getItem(`cp_billing_data_${p.id}`));
-
-        if (!hasSavedData) {
+        if (!supabaseData) {
           const saved = localStorage.getItem(`cp_billing_data_${p.id}`);
           const parsed: any = safeJsonParse(saved, null);
           if (parsed) {

@@ -1,5 +1,6 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { supabaseService } from '../services/supabaseService';
+import { isSupabaseConfigured } from '../lib/supabase';
 import { safeJsonParse } from '../utils/safeJson';
 import {
   BarChart,
@@ -1194,121 +1195,266 @@ export const BillingAndSubcontractorView: React.FC<Props> = ({ projectId = 'pjt-
     performanceBond: clientContract.performanceBond || 0
   });
 
+  const [serverSyncStatus, setServerSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error' | 'offline'>(
+    isSupabaseConfigured ? 'idle' : 'offline'
+  );
+  const [serverSyncMessage, setServerSyncMessage] = useState<string>(
+    isSupabaseConfigured
+      ? ''
+      : 'Supabase 연결 설정(VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY)이 없어 현재 브라우저 로컬에만 저장됩니다.'
+  );
+
+  const latestDataRef = useRef({
+    clientContract,
+    clientBillings,
+    subContracts,
+    subBillings,
+    clientBillingItems,
+    subBillingItems,
+    executionBudgets
+  });
+
+  useEffect(() => {
+    latestDataRef.current = {
+      clientContract,
+      clientBillings,
+      subContracts,
+      subBillings,
+      clientBillingItems,
+      subBillingItems,
+      executionBudgets
+    };
+  }, [clientContract, clientBillings, subContracts, subBillings, clientBillingItems, subBillingItems, executionBudgets]);
+
   const handleResetToDefault = () => {
-    supabaseService.deleteBillingData(projectId);
+    localStorage.removeItem(`cp_billing_data_${projectId}`);
+    if (isSupabaseConfigured) {
+      supabaseService.deleteBillingData(projectId).catch(err => {
+        console.error('Failed to delete billing data:', err);
+      });
+    }
     window.location.reload();
   };
 
   // Load stored data if present
   React.useEffect(() => {
+    let isCancelled = false;
     const isSample = projectId === 'pjt-1' || projectId === 'p-1';
 
-    supabaseService.getBillingData(projectId).then(parsed => {
-      try {
-        if (parsed && Object.keys(parsed).length > 0 && parsed.clientContract) {
-          // Migration check for legacy amounts
-          const hasLegacyAmount = parsed.clientContract && 
-            (parsed.clientContract.initialAmount === 45000000000 || 
-             parsed.clientContract.currentAmount === 48500000000);
+    const hasMeaningfulData = (data: any) => {
+      if (!data) return false;
+      return Boolean(
+        Number(data.clientContract?.initialAmount || 0) > 0 ||
+        Number(data.clientContract?.currentAmount || 0) > 0 ||
+        (Array.isArray(data.clientBillings) && data.clientBillings.length > 0) ||
+        (Array.isArray(data.subContracts) && data.subContracts.length > 0) ||
+        (Array.isArray(data.subBillings) && data.subBillings.length > 0)
+      );
+    };
 
-          const hasLegacyBillings = parsed.clientBillings && parsed.clientBillings.some((b: any) => {
-            const claim = Number(b.currentClaimAmt || 0);
-            const net = Number(b.netClaimAmt || 0);
-            const coll = Number(b.collectedAmt || 0);
-            const vat = Number(b.vatAmt || 0);
-            return claim > 5000000000 || coll > 5000000000 || vat > 0;
-          });
+    const applyCleanEmptyState = () => {
+      const emptyContract = getEmptyClientContract(projectId);
+      setClientContract(emptyContract);
+      setClientBillings([]);
+      setSubContracts([]);
+      setSubBillings([]);
+      setClientBillingItems([]);
+      setSubBillingItems([]);
+      setExecutionBudgets([]);
+      latestDataRef.current = {
+        clientContract: emptyContract,
+        clientBillings: [],
+        subContracts: [],
+        subBillings: [],
+        clientBillingItems: [],
+        subBillingItems: [],
+        executionBudgets: []
+      };
+    };
 
-          if (hasLegacyAmount || hasLegacyBillings) {
-            supabaseService.deleteBillingData(projectId);
-            window.location.reload();
-            return;
-          }
-
-          // Check if mock data is incorrectly stored in a non-sample project
-          const containsMockData = !isSample && (
-            parsed.clientContract.id === 'cc-01' ||
-            parsed.clientContract.initialAmount === 10000000000 ||
-            (Array.isArray(parsed.subContracts) && parsed.subContracts.some((s: any) => s.id === 'subc-1' || (s.contractorName && s.contractorName.includes('삼우토건'))))
-          );
-
-          if (containsMockData) {
-            console.log('Clearing mock data from non-sample project:', projectId);
-            const emptyContract = getEmptyClientContract(projectId);
-            setClientContract(emptyContract);
-            setClientBillings([]);
-            setSubContracts([]);
-            setSubBillings([]);
-            setClientBillingItems([]);
-            setSubBillingItems([]);
-            setExecutionBudgets([]);
-
-            const cleanDataToSave = {
-              clientContract: emptyContract,
-              clientBillings: [],
-              subContracts: [],
-              subBillings: [],
-              clientBillingItems: [],
-              subBillingItems: [],
-              executionBudgets: []
-            };
-            localStorage.setItem(`cp_billing_data_${projectId}`, JSON.stringify(cleanDataToSave));
-            supabaseService.saveBillingData(projectId, cleanDataToSave);
-            return;
-          }
-
-          if (parsed.clientContract) setClientContract(parsed.clientContract);
-          if (parsed.clientBillings) setClientBillings(parsed.clientBillings);
-          if (parsed.subContracts) setSubContracts(parsed.subContracts);
-          if (parsed.subBillings) {
-            const filteredSubBillings = Array.isArray(parsed.subBillings)
-              ? parsed.subBillings.filter((sb: any) => sb && sb.id !== 'subb-1' && sb.id !== 'subb-2' && sb.id !== 'subb-3')
-              : [];
-            setSubBillings(filteredSubBillings);
-          }
-          if (parsed.clientBillingItems) setClientBillingItems(parsed.clientBillingItems);
-          if (parsed.subBillingItems) {
-            const filteredSubBillingItems = Array.isArray(parsed.subBillingItems)
-              ? parsed.subBillingItems.filter((sbi: any) => sbi && sbi.subcontractorBillingId !== 'subb-1' && sbi.subcontractorBillingId !== 'subb-2' && sbi.subcontractorBillingId !== 'subb-3')
-              : [];
-            setSubBillingItems(filteredSubBillingItems);
-          }
-          if (parsed.executionBudgets) setExecutionBudgets(parsed.executionBudgets);
-        } else {
-          // No stored data found: if non-sample project, enforce clean empty state
-          if (!isSample) {
-            const emptyContract = getEmptyClientContract(projectId);
-            setClientContract(emptyContract);
-            setClientBillings([]);
-            setSubContracts([]);
-            setSubBillings([]);
-            setClientBillingItems([]);
-            setSubBillingItems([]);
-            setExecutionBudgets([]);
-          }
-        }
-      } catch (e) {
-        console.error('Failed to parse saved billing data:', e);
+    const applyParsedData = (parsed: any): boolean => {
+      if (!parsed || Object.keys(parsed).length === 0 || !parsed.clientContract) {
+        return false;
       }
-    });
+
+      // Check only exact sample mock IDs in non-sample projects (never match real contract amounts or company names)
+      const containsMockData = !isSample && (
+        parsed.clientContract.id === 'cc-01' ||
+        (Array.isArray(parsed.subContracts) && parsed.subContracts.some((s: any) => s?.id === 'subc-1'))
+      );
+
+      if (containsMockData) {
+        console.log('Clearing mock data from non-sample project:', projectId);
+        applyCleanEmptyState();
+        const cleanDataToSave = {
+          clientContract: getEmptyClientContract(projectId),
+          clientBillings: [],
+          subContracts: [],
+          subBillings: [],
+          clientBillingItems: [],
+          subBillingItems: [],
+          executionBudgets: []
+        };
+        localStorage.setItem(`cp_billing_data_${projectId}`, JSON.stringify(cleanDataToSave));
+        if (isSupabaseConfigured) {
+          supabaseService.saveBillingData(projectId, cleanDataToSave).catch(err => {
+            console.error('Failed to clear mock billing data in Supabase:', err);
+          });
+        }
+        return true;
+      }
+
+      const nextSubBillings = Array.isArray(parsed.subBillings)
+        ? parsed.subBillings.filter((sb: any) => sb && sb.id !== 'subb-1' && sb.id !== 'subb-2' && sb.id !== 'subb-3')
+        : [];
+      const nextSubBillingItems = Array.isArray(parsed.subBillingItems)
+        ? parsed.subBillingItems.filter((sbi: any) => sbi && sbi.subcontractorBillingId !== 'subb-1' && sbi.subcontractorBillingId !== 'subb-2' && sbi.subcontractorBillingId !== 'subb-3')
+        : [];
+
+      const nextClientContract = parsed.clientContract;
+      const nextClientBillings = Array.isArray(parsed.clientBillings) ? parsed.clientBillings : [];
+      const nextSubContracts = Array.isArray(parsed.subContracts) ? parsed.subContracts : [];
+      const nextClientBillingItems = Array.isArray(parsed.clientBillingItems) ? parsed.clientBillingItems : [];
+      const nextExecutionBudgets = Array.isArray(parsed.executionBudgets) ? parsed.executionBudgets : [];
+
+      setClientContract(nextClientContract);
+      setClientBillings(nextClientBillings);
+      setSubContracts(nextSubContracts);
+      setSubBillings(nextSubBillings);
+      setClientBillingItems(nextClientBillingItems);
+      setSubBillingItems(nextSubBillingItems);
+      setExecutionBudgets(nextExecutionBudgets);
+
+      latestDataRef.current = {
+        clientContract: nextClientContract,
+        clientBillings: nextClientBillings,
+        subContracts: nextSubContracts,
+        subBillings: nextSubBillings,
+        clientBillingItems: nextClientBillingItems,
+        subBillingItems: nextSubBillingItems,
+        executionBudgets: nextExecutionBudgets
+      };
+      return true;
+    };
+
+    const loadBillingData = async () => {
+      const localRaw = localStorage.getItem(`cp_billing_data_${projectId}`);
+      const localParsed = safeJsonParse<any>(localRaw, null);
+
+      if (!isSupabaseConfigured) {
+        setServerSyncStatus('offline');
+        setServerSyncMessage('Supabase 연결 설정(VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY)이 없어 현재 브라우저 로컬에만 저장됩니다.');
+        if (!applyParsedData(localParsed) && !isSample) {
+          applyCleanEmptyState();
+        }
+        return;
+      }
+
+      try {
+        const remoteParsed = await supabaseService.getBillingData(projectId);
+        if (isCancelled) return;
+
+        if (remoteParsed && Object.keys(remoteParsed).length > 0 && remoteParsed.clientContract) {
+          const applied = applyParsedData(remoteParsed);
+          if (applied) {
+            localStorage.setItem(`cp_billing_data_${projectId}`, JSON.stringify(remoteParsed));
+            setServerSyncStatus('idle');
+            setServerSyncMessage('');
+          }
+        } else if (localParsed && Object.keys(localParsed).length > 0 && localParsed.clientContract && hasMeaningfulData(localParsed)) {
+          // Server row does not exist yet while local has unsynced user data: restore and upload to server
+          applyParsedData(localParsed);
+          try {
+            await supabaseService.saveBillingData(projectId, latestDataRef.current);
+            if (!isCancelled) {
+              setServerSyncStatus('saved');
+              setServerSyncMessage('');
+            }
+          } catch (syncErr: any) {
+            console.error('Failed to sync local billing data to Supabase:', syncErr);
+            if (!isCancelled) {
+              setServerSyncStatus('error');
+              setServerSyncMessage(syncErr?.message || '로컬 데이터를 서버에 동기화하지 못했습니다.');
+            }
+          }
+        } else if (!isSample) {
+          applyCleanEmptyState();
+          setServerSyncStatus('idle');
+          setServerSyncMessage('');
+        }
+      } catch (err: any) {
+        if (isCancelled) return;
+        console.error('Failed to load billing data from Supabase:', err);
+        setServerSyncStatus('error');
+        setServerSyncMessage(err?.message || '서버에서 기성&외주 데이터를 불러오지 못해 로컬 데이터를 표시합니다.');
+        if (!applyParsedData(localParsed) && !isSample) {
+          applyCleanEmptyState();
+        }
+      }
+    };
+
+    loadBillingData();
+    return () => {
+      isCancelled = true;
+    };
   }, [projectId]);
 
   // Helper to save to Supabase
   const saveToSupabase = async (updatedDataFields: any) => {
+    const current = latestDataRef.current;
     const dataToSave = {
-      clientContract: updatedDataFields.clientContract !== undefined ? updatedDataFields.clientContract : clientContract,
-      clientBillings: updatedDataFields.clientBillings !== undefined ? updatedDataFields.clientBillings : clientBillings,
-      subContracts: updatedDataFields.subContracts !== undefined ? updatedDataFields.subContracts : subContracts,
-      subBillings: updatedDataFields.subBillings !== undefined ? updatedDataFields.subBillings : subBillings,
-      clientBillingItems: updatedDataFields.clientBillingItems !== undefined ? updatedDataFields.clientBillingItems : clientBillingItems,
-      subBillingItems: updatedDataFields.subBillingItems !== undefined ? updatedDataFields.subBillingItems : subBillingItems,
-      executionBudgets: updatedDataFields.executionBudgets !== undefined ? updatedDataFields.executionBudgets : executionBudgets,
+      clientContract: updatedDataFields.clientContract !== undefined ? updatedDataFields.clientContract : current.clientContract,
+      clientBillings: updatedDataFields.clientBillings !== undefined ? updatedDataFields.clientBillings : current.clientBillings,
+      subContracts: updatedDataFields.subContracts !== undefined ? updatedDataFields.subContracts : current.subContracts,
+      subBillings: updatedDataFields.subBillings !== undefined ? updatedDataFields.subBillings : current.subBillings,
+      clientBillingItems: updatedDataFields.clientBillingItems !== undefined ? updatedDataFields.clientBillingItems : current.clientBillingItems,
+      subBillingItems: updatedDataFields.subBillingItems !== undefined ? updatedDataFields.subBillingItems : current.subBillingItems,
+      executionBudgets: updatedDataFields.executionBudgets !== undefined ? updatedDataFields.executionBudgets : current.executionBudgets,
     };
+
+    latestDataRef.current = dataToSave;
     try {
       localStorage.setItem(`cp_billing_data_${projectId}`, JSON.stringify(dataToSave));
+    } catch (localErr) {
+      console.error('Failed to save billing data to localStorage:', localErr);
+    }
+
+    if (!isSupabaseConfigured) {
+      setServerSyncStatus('offline');
+      setServerSyncMessage('Supabase 연결 설정이 없어 브라우저(로컬)에만 저장되었습니다.');
+      return;
+    }
+
+    try {
+      setServerSyncStatus('saving');
       await supabaseService.saveBillingData(projectId, dataToSave);
-    } catch (err) {
+      setServerSyncStatus('saved');
+      setServerSyncMessage('');
+    } catch (err: any) {
       console.error('Failed to save billing data to Supabase:', err);
+      const errMsg = err?.message || '서버 저장 중 오류가 발생했습니다.';
+      setServerSyncStatus('error');
+      setServerSyncMessage(errMsg);
+      setConfirmModal({
+        isOpen: true,
+        title: '서버 저장 실패',
+        message: `브라우저(로컬)에는 임시 저장되었지만 서버(Supabase) 저장에 실패했습니다. (${errMsg})`,
+        type: 'warning'
+      });
+    }
+  };
+
+  const handleRetryServerSync = async () => {
+    if (!isSupabaseConfigured) return;
+    try {
+      setServerSyncStatus('saving');
+      await supabaseService.saveBillingData(projectId, latestDataRef.current);
+      setServerSyncStatus('saved');
+      setServerSyncMessage('');
+    } catch (err: any) {
+      console.error('Retry billing data sync failed:', err);
+      setServerSyncStatus('error');
+      setServerSyncMessage(err?.message || '서버 동기화에 실패했습니다.');
     }
   };
   const [amendmentForm, setAmendmentForm] = useState({
@@ -2426,7 +2572,23 @@ export const BillingAndSubcontractorView: React.FC<Props> = ({ projectId = 'pjt-
         }, [] as React.ReactNode[])}
       </div>
 
-
+      {(serverSyncStatus === 'offline' || serverSyncStatus === 'error') && (
+        <div className="mb-4 px-4 py-2.5 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 text-xs font-bold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="shrink-0 text-amber-600" />
+            <span>{serverSyncMessage || '서버 저장에 문제가 발생하여 로컬에만 저장되었습니다.'}</span>
+          </div>
+          {isSupabaseConfigured && (
+            <button
+              type="button"
+              onClick={handleRetryServerSync}
+              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0 transition-colors cursor-pointer"
+            >
+              서버에 다시 저장
+            </button>
+          )}
+        </div>
+      )}
 
       {/* ---------------------------------------------------- */}
       {/* 0. 프로젝트 기성&외주 대시보드 (TAB 0) */}
